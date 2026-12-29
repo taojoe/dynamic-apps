@@ -1,12 +1,7 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-	AgentOs,
-	type AgentOsOptions,
-	createHostDirBackend,
-} from "@rivet-dev/agentos-core";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { AgentOs, hostDirMount, type AgentOsOptions } from "@rivet-dev/agentos-core";
 import { packAospkgFromTarBytes } from "@rivet-dev/agentos-toolchain";
 import appsBuilder, {
 	appBundleManifestVersion,
@@ -43,6 +38,10 @@ export const DEFAULT_MAX_BUILD_ARTIFACT_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_MAX_BUILD_ARTIFACT_FILES = 4_096;
 export const DEFAULT_MAX_BUILD_ARTIFACT_FILE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_BUILD_FILESYSTEM_BYTES = 2 * 1024 * 1024 * 1024;
+// npm install of large agent runtimes (e.g. Pi Durable + Pi AI SDKs) creates
+// tens of thousands of files; agentOS defaults to 16384 inodes. Keep a bounded
+// but higher build-only limit so legitimate dependency trees can install.
+export const DEFAULT_MAX_BUILD_INODE_COUNT = 131_072;
 
 const DEFAULT_BUILD_CONFIG: BuildConfig = {
 	maxSourceBytes: DEFAULT_MAX_SOURCE_BYTES,
@@ -61,6 +60,42 @@ const NOOP_LOGGER: DynamicAppsLogger = {
 	info() {},
 	error() {},
 };
+
+/**
+ * Optional host-prepared node_modules mounted read-only at /workspace/node_modules.
+ * F7 spike hook for offline/large dependency trees (e.g. Pi Durable) so the
+ * build VM does not need npm registry access; install/build/prune are skipped.
+ */
+export function preinstalled_node_modules_dir(): string | undefined {
+	const raw = process.env.DYNAMIC_APPS_BUILD_PREINSTALLED_NODE_MODULES?.trim();
+	if (!raw) return undefined;
+	const dir = resolve(raw);
+	if (!existsSync(dir)) {
+		fail(
+			"dynamic_apps_invalid_config",
+			`DYNAMIC_APPS_BUILD_PREINSTALLED_NODE_MODULES does not exist: ${dir}`,
+		);
+	}
+	return dir;
+}
+
+function preinstalled_node_modules_for_input(
+	input: BuildAppReleaseInput,
+	preinstalled: string | undefined,
+): string | null {
+	if (!preinstalled) return null;
+	const source = textFile(input.files, "package.json");
+	if (!source) return null;
+	const host_manifest = resolve(preinstalled, "..", "package.json");
+	if (!existsSync(host_manifest)) return null;
+	const source_name = (JSON.parse(source) as { name?: unknown }).name;
+	const host_name = (JSON.parse(readFileSync(host_manifest, "utf8")) as {
+		name?: unknown;
+	}).name;
+	return typeof source_name === "string" && source_name === host_name
+		? preinstalled
+		: null;
+}
 
 export interface ExecResult {
 	exitCode: number;
@@ -393,7 +428,11 @@ async function buildRelease(
 	config: BuildConfig,
 	logger: DynamicAppsLogger,
 ): Promise<Uint8Array> {
-	const build = await createBuildVmFactory(config)();
+	const preinstalled = preinstalled_node_modules_for_input(
+		input,
+		preinstalled_node_modules_dir(),
+	);
+	const build = await createBuildVmFactory(config, preinstalled)();
 	const startedAt = performance.now();
 	const phase = (name: string) =>
 		logger.info({
@@ -436,71 +475,81 @@ async function buildRelease(
 				{ path: failedWrite.path, error: failedWrite.error },
 			);
 		}
-		const installArgs = [
-			plan.hasLockfile && !plan.usesRivetKit ? "ci" : "install",
-			"--install-strategy=shallow",
-			"--include=dev",
-			"--omit=optional",
-			"--omit=peer",
-			"--legacy-peer-deps",
-			"--no-audit",
-			"--no-fund",
-			"--maxsockets=16",
-			"--loglevel=error",
-		];
-		const install = await build.execArgv("npm", installArgs, {
-			cwd: "/workspace",
-			env: { NODE_ENV: "development", NPM_CONFIG_PRODUCTION: "false" },
-			timeout: config.buildTimeoutMs,
-			captureStdio: true,
-		});
-		if (install.exitCode !== 0) {
-			throwCommandFailure(
-				"install",
-				`npm ${installArgs[0]}`,
-				install,
-				config.maxBuildOutputBytes,
-			);
-		}
-		phase("dependencies_installed");
-		if (plan.build) {
-			const result = await build.execArgv("npm", ["run", "build"], {
-				cwd: "/workspace",
-				timeout: config.buildTimeoutMs,
-				captureStdio: true,
-			});
-			if (result.exitCode !== 0) {
-				throwCommandFailure(
-					"build",
-					"npm run build",
-					result,
-					config.maxBuildOutputBytes,
-				);
-			}
-			phase("application_built");
-		}
-		const prune = await build.execArgv(
-			"npm",
-			[
-				"prune",
-				"--omit=dev",
+		if (preinstalled) {
+			phase("node_modules_preinstalled");
+		} else {
+			const installArgs = [
+				plan.hasLockfile && !plan.usesRivetKit ? "ci" : "install",
+				"--install-strategy=shallow",
+				"--include=dev",
 				"--omit=optional",
 				"--omit=peer",
 				"--legacy-peer-deps",
-			],
-			{
+				"--no-audit",
+				"--no-fund",
+				// Large dependency trees (Pi Durable + Pi AI SDKs) overload agentOS's
+				// VM TLS bridge with 16 parallel registry sockets (handshake EOF).
+				"--maxsockets=4",
+				"--fetch-retries=5",
+				"--fetch-retry-mintimeout=2_000",
+				"--fetch-retry-maxtimeout=30_000",
+				"--fetch-timeout=300_000",
+				"--loglevel=error",
+			];
+			const install = await build.execArgv("npm", installArgs, {
 				cwd: "/workspace",
+				env: { NODE_ENV: "development", NPM_CONFIG_PRODUCTION: "false" },
 				timeout: config.buildTimeoutMs,
 				captureStdio: true,
-			},
-		);
-		if (prune.exitCode !== 0) {
-			throwCommandFailure(
-				"install",
-				"npm prune --omit=dev --omit=optional",
-				prune,
-				config.maxBuildOutputBytes,
+			});
+			if (install.exitCode !== 0) {
+				throwCommandFailure(
+					"install",
+					`npm ${installArgs[0]}`,
+					install,
+					config.maxBuildOutputBytes,
+				);
+			}
+			phase("dependencies_installed");
+			if (plan.build) {
+				const result = await build.execArgv("npm", ["run", "build"], {
+					cwd: "/workspace",
+					timeout: config.buildTimeoutMs,
+					captureStdio: true,
+				});
+				if (result.exitCode !== 0) {
+					throwCommandFailure(
+						"build",
+						"npm run build",
+						result,
+						config.maxBuildOutputBytes,
+					);
+				}
+				phase("application_built");
+			}
+			const prune = await build.execArgv(
+				"npm",
+				[
+					"prune",
+					"--omit=dev",
+					"--omit=optional",
+					"--omit=peer",
+					"--legacy-peer-deps",
+				],
+				{
+					cwd: "/workspace",
+					timeout: config.buildTimeoutMs,
+					captureStdio: true,
+				},
 			);
+			if (prune.exitCode !== 0) {
+				throwCommandFailure(
+					"install",
+					"npm prune --omit=dev --omit=optional",
+					prune,
+					config.maxBuildOutputBytes,
+				);
+			}
 		}
 		const nativeAddonCheck = await build.execArgv(
 			"node",
@@ -711,6 +760,7 @@ async function buildRelease(
 
 export function createBuildVmFactory(
 	config: BuildConfig,
+	preinstalled: string | null = preinstalled_node_modules_dir() ?? null,
 ): () => Promise<BuildHandle> {
 	const options: AgentOsOptions = {
 		// agentOS vendors the shell and tar the build runs in its default software.
@@ -723,6 +773,15 @@ export function createBuildVmFactory(
 			env: "allow",
 			network: "allow",
 		},
+		...(preinstalled
+			? {
+					mounts: [
+						hostDirMount("/workspace/node_modules", preinstalled, {
+							readOnly: true,
+						}),
+					],
+				}
+			: {}),
 		limits: {
 			tls: { maxBufferedBytes: 16 * 1024 * 1024 },
 			jsRuntime: { v8HeapLimitMb: 1_024 },
@@ -733,56 +792,39 @@ export function createBuildVmFactory(
 				maxFdWriteBytes: 16 * 1024 * 1024,
 				maxSocketBufferedBytes: 16 * 1024 * 1024,
 				maxFilesystemBytes: config.maxBuildFilesystemBytes,
+				maxInodeCount: DEFAULT_MAX_BUILD_INODE_COUNT,
 			},
 		},
 	};
 	return async () => {
-		const outputDirectory = await mkdtemp(
-			join(tmpdir(), "dynamic-apps-build-output-"),
-		);
-		await chmod(outputDirectory, 0o777);
-		const artifactGuestPath = "/agentos-app-output/agentos-app.tar";
-		const artifactHostPath = join(outputDirectory, "agentos-app.tar");
-		let vm: AgentOs;
-		try {
-			vm = await AgentOs.create({
-				...options,
-				mounts: [
-					{
-						path: "/agentos-app-output",
-						readOnly: false,
-						plugin: createHostDirBackend({
-							hostPath: outputDirectory,
-							readOnly: false,
-						}),
-					},
-				],
-			});
-		} catch (error) {
-			await rm(outputDirectory, { recursive: true, force: true });
-			throw error;
-		}
+		// Keep the archive inside the VM filesystem and read it through the
+		// agentOS filesystem API. Writing the archive directly through a
+		// host-dir mount fails with EPERM on macOS hosts (agentOS 0.4.9).
+		const artifactGuestPath = "/tmp/agentos-app.tar";
+		const vm = await AgentOs.create(options);
 		return {
 			artifactGuestPath,
 			writeFiles: (...args) => vm.writeFiles(...args),
 			execArgv: (...args) => vm.execArgv(...args),
-			artifactSize: async () => (await stat(artifactHostPath)).size,
-			readArtifact: async () =>
-				new Uint8Array(await readFile(artifactHostPath)),
-			dispose: async () => {
-				const results = await Promise.allSettled([
-					vm.dispose(),
-					rm(outputDirectory, { recursive: true, force: true }),
-				]);
-				const failures = results.flatMap((result) =>
-					result.status === "rejected" ? [result.reason] : [],
-				);
-				if (failures.length > 0) {
-					throw new AggregateError(
-						failures,
-						"failed to dispose Dynamic Apps build VM output",
+			artifactSize: async () =>
+				(await vm.filesystem.stat(artifactGuestPath)).size,
+			readArtifact: async () => {
+				// Stream the archive out of the VM. A single filesystem read is
+				// rejected above 8 MiB by the agentOS stdio terminal response cap.
+				const chunks: Uint8Array[] = [];
+				const process = await vm.process.spawn("cat", [artifactGuestPath], {
+					onStdout: (data) => chunks.push(new Uint8Array(data)),
+				});
+				const exit = await vm.process.wait(process.pid);
+				if (exit.exitCode !== 0) {
+					throw new Error(
+						`failed to read build artifact from VM with exit code ${exit.exitCode ?? 1}`,
 					);
 				}
+				return new Uint8Array(Buffer.concat(chunks));
+			},
+			dispose: async () => {
+				await vm.dispose();
 			},
 		};
 	};

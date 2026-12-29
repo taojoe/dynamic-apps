@@ -5,6 +5,7 @@ import {
 	copyFile,
 	cp,
 	mkdir,
+	open,
 	readFile,
 	readdir,
 	rename,
@@ -114,7 +115,29 @@ for (const output of build.outputFiles ?? []) {
 		throw new Error(`App Bundle output escapes release root: ${output.path}`);
 	}
 	await mkdir(dirname(outputPath), { recursive: true });
-	await writeFile(outputPath, output.contents);
+	// agentOS caps each Node fs bridge request at 16MiB. Large agent-runtime
+	// bundles exceed that in one writeFile call, so stream in bounded chunks.
+	await writeBoundedFile(outputPath, output.contents);
+}
+
+async function writeBoundedFile(path, content) {
+	const chunkSize = 8 * 1024 * 1024;
+	if (content.byteLength <= chunkSize) {
+		await writeFile(path, content);
+		return;
+	}
+	const handle = await open(path, "w");
+	try {
+		for (let offset = 0; offset < content.byteLength; offset += chunkSize) {
+			const chunk = content.subarray(
+				offset,
+				Math.min(offset + chunkSize, content.byteLength),
+			);
+			await handle.write(chunk);
+		}
+	} finally {
+		await handle.close();
+	}
 }
 
 const unsupported = build.warnings.filter((warning) =>

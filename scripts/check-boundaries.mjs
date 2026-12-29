@@ -32,8 +32,8 @@ const corePackage = JSON.parse(
 );
 assert(
 	!corePackage.dependencies?.["@rivet-dev/agentos"] &&
-		corePackage.dependencies?.["@rivet-dev/agentos-core"] === "0.4.3" &&
-		corePackage.dependencies?.["@rivet-dev/agentos-toolchain"] === "0.4.3",
+		corePackage.dependencies?.["@rivet-dev/agentos-core"] === "0.4.9" &&
+		corePackage.dependencies?.["@rivet-dev/agentos-toolchain"] === "0.4.9",
 	"core must use exact pinned agentOS Core implementation dependencies",
 );
 assert(
@@ -59,7 +59,7 @@ assert(
 	"the adapter must use the exact matching core version",
 );
 assert(
-	mainPackage.dependencies?.["@rivet-dev/agentos-core"] === "0.4.3",
+	mainPackage.dependencies?.["@rivet-dev/agentos-core"] === "0.4.9",
 	"the adapter must declare the exact agentOS runtime it imports",
 );
 for (const dependency of [
@@ -114,9 +114,7 @@ for (const identity of [
 
 const runtime = await read("packages/dynamic-apps-core/src/runtime.ts");
 assert(
-	runtime.includes(
-		'hash.update("dynamic-apps-release-v19-mounted-hono-router\\0")',
-	),
+	runtime.includes('hash.update("dynamic-apps-release-v20-rivet-v3-envoy\\0")'),
 	"release hash domain changed",
 );
 

@@ -148,7 +148,19 @@ export function createAppsRouter(
 				return Response.redirect(url, 308);
 			}
 			url.pathname = suffix.startsWith("/") ? suffix : `/${suffix}`;
-			const forwarded = new Request(url, original);
+			const hasBody = original.method !== "GET" && original.method !== "HEAD";
+			const init: RequestInit & { duplex?: "half" } = {
+				method: original.method,
+				headers: original.headers,
+				body: hasBody ? (original.body ?? undefined) : undefined,
+				...(hasBody ? { duplex: "half" as const } : {}),
+				signal: original.signal,
+				redirect: original.redirect,
+			};
+			// Construct from explicit init fields instead of `new Request(url, original)`:
+			// @hono/node-server 2.1.1's Request subclass triggers ERR_INVALID_THIS
+			// when cloned as an init on Node 26.
+			const forwarded = new Request(url, init);
 			return await executor.request(appId, forwarded, requestId(original));
 		} catch (error) {
 			return exceptionResponse(error);
